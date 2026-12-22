@@ -6,6 +6,7 @@ set -eu
 umask 077
 fail() { printf '%s\n' "dotfiles: $*" >&2; exit 1; }
 fetch() {
+    progress "Downloading $(basename -- "$2")"
     if command -v curl >/dev/null 2>&1; then
         curl --fail --silent --show-error --location "$1" -o "$2"
     elif command -v wget >/dev/null 2>&1; then
@@ -45,10 +46,35 @@ fi
 case "$DOTFILES_STATE_HOME" in /*) ;; *) fail 'DOTFILES_STATE_HOME must be an absolute path.' ;; esac
 export DOTFILES_STATE_HOME
 work=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-bootstrap.XXXXXXXX")
-cleanup() { rm -rf -- "$work"; }
+cleanup() {
+    if [ -n "$ticker" ] && [ -f "$work/progress" ]; then
+        kill "$ticker" 2>/dev/null || :
+        wait "$ticker" 2>/dev/null || :
+    fi
+    rm -rf -- "$work"
+}
+ticker=
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Keep status off stdout (nix-build and --command both return data there).
+export DOTFILES_PROGRESS="$work/progress"
+progress() {
+    printf 'dotfiles: %s...\n' "$1" >&2
+    printf '%s\n' "$1" > "$DOTFILES_PROGRESS"
+}
+progress "Checking the checkout and Nix installation"
+# Report elapsed setup time even while Nix silently unpacks nixpkgs.
+# The shell entry point removes the marker before running user commands.
+(
+    started=$(date +%s)
+    while sleep 15 2>/dev/null; do
+        [ -f "$DOTFILES_PROGRESS" ] || break
+        IFS= read -r stage < "$DOTFILES_PROGRESS" || continue
+        printf 'dotfiles: %s... (%ds elapsed)\n' "$stage" "$(($(date +%s) - started))" >&2
+    done
+) </dev/null >/dev/null &
+ticker=$!
 # Only a real local install.sh selects a checkout. Pasted text uses a snapshot.
 repo=
 if [ -f "$0" ] && [ "$(basename -- "$0")" = install.sh ]; then
@@ -123,7 +149,7 @@ if ! command -v nix-shell >/dev/null 2>&1; then
         ln -s "$portable" "$work/bin/nix-shell"
         ln -s "$portable" "$work/bin/nix-build"
         PATH="$work/bin:$PATH"; export PATH
-        printf '%s\n' 'Using rootless Nix in the user cache (PRoot; no sudo or system changes).'
+        progress "Initializing rootless Nix in the user cache (PRoot, no sudo or system changes)"
         # Initialize once, then expose this same Nix inside the virtual store.
         # Mixing a newer Nix into the portable store could change its DB format.
         nix-shell --version >/dev/null
@@ -145,6 +171,7 @@ if ! command -v nix-shell >/dev/null 2>&1; then
         verify "$work/nix-installer" "$expected"
         chmod 700 "$work/nix-installer"
         unset NIX_INSTALLER_NO_CONFIRM NIX_INSTALLER_FORCE
+        progress "Running the interactive macOS Nix installer (check for prompts)"
         "$work/nix-installer" install --no-modify-profile </dev/tty
         PATH="/nix/var/nix/profiles/default/bin:$PATH"; export PATH
     fi
@@ -154,14 +181,20 @@ command -v nix-shell >/dev/null 2>&1 || fail 'Nix installation did not provide n
 export DOTFILES_NIX_BIN="$nix_bin" DOTFILES_ROOT="$repo" DOTFILES_COMMAND="$command_text"
 # Pin the entry Bash too: no channels, NIX_PATH, or host-Bash version assumption.
 command -v nix-build >/dev/null 2>&1 || fail 'Existing Nix must also provide nix-build.'
+progress "Preparing the pinned Bash shell (the first run can take several minutes)"
 NIX_BUILD_SHELL="$(nix-build "$repo/shell.nix" -A bootstrapShell --no-out-link)/bin/bash"
 export NIX_BUILD_SHELL
 # Keep the original working directory. No profile install or channel update.
 # Purity here controls environment variables; this is NOT a filesystem sandbox.
+progress "Fetching and building the development tools"
 nix-shell "$repo/shell.nix" --pure \
     --keep HOME --keep TERM --keep COLORTERM --keep SSH_AUTH_SOCK \
     --keep DOTFILES_ROOT --keep DOTFILES_COMMAND --keep DOTFILES_NIX_BIN --keep DOTFILES_STATE_HOME --keep TMPDIR \
     --keep DOTFILES_ZOXIDE_ROOT --keep DOTFILES_ZOXIDE_DEPTH \
     --keep NIX_BUILD_SHELL --keep NIX_CONF_DIR --keep NIX_SSL_CERT_FILE --keep SSL_CERT_FILE \
-    --run '"$DOTFILES_RUNNER"'
+    --keep DOTFILES_PROGRESS \
+    --run 'rm -f -- "$DOTFILES_PROGRESS"
+           unset DOTFILES_PROGRESS
+           echo "dotfiles: Tools ready. Starting the session." >&2
+           "$DOTFILES_RUNNER"'
 )
